@@ -1,51 +1,64 @@
 package amp
 
 import (
-	"math"
+	"math/bits"
 	"sync"
-
-	"github.com/colega/zeropool"
 )
 
-type reuse[T any] func(fn func(t T) T)
-
-func reuser[T any](new func() T) reuse[T] {
-	pool := sync.Pool{New: func() any {
-		return new()
-	}}
-
-	return func(fn func(t T) T) {
-		t := pool.Get().(T)
-		defer func() {
-			_ = recover()
-
-			pool.Put(t)
-		}()
-
-		t = fn(t)
-	}
+// bReuse provides thread-safe byte buffer pooling keyed by power-of-two size buckets.
+type bReuse struct {
+	pools [32]sync.Pool
 }
 
-type bReuse map[int]*zeropool.Pool[[]byte]
-
-func (m bReuse) Use(l int, fn func([]byte)) {
-	n := int(math.Pow(2, math.Ceil(math.Log2(float64(l)))))
-	r, ok := m[n]
-	if !ok {
-		r = m.init(n)
+// Get retrieves a byte slice of length l with underlying power-of-two capacity from the pool.
+// The caller should return the buffer using Put when done.
+func (br *bReuse) Get(l int) []byte {
+	if l <= 0 {
+		return nil
 	}
 
-	b := r.Get()
-	fn(b[:l])
-	r.Put(b)
+	idx := poolIndex(l)
+	p := &br.pools[idx]
+	v := p.Get()
+
+	if v == nil {
+		return make([]byte, l, 1<<idx)
+	}
+
+	buf := v.([]byte)
+	return buf[:l]
 }
 
-func (m bReuse) init(l int) *zeropool.Pool[[]byte] {
-	p := zeropool.New(func() []byte {
-		return make([]byte, l)
-	})
+// Put returns a buffer slice back to its corresponding power-of-two size bucket pool.
+func (br *bReuse) Put(buf []byte) {
+	c := cap(buf)
+	if c <= 0 {
+		return
+	}
 
-	m[l] = &p
-
-	return &p
+	idx := poolIndex(c)
+	br.pools[idx].Put(buf[:c])
 }
+
+// Use retrieves a byte slice of at least size l from the pool, calls fn with the slice trimmed to length l,
+// and returns the underlying buffer back to the pool when fn completes.
+func (br *bReuse) Use(l int, fn func([]byte)) {
+	if l <= 0 {
+		fn(nil)
+		return
+	}
+
+	buf := br.Get(l)
+	fn(buf)
+	br.Put(buf)
+}
+
+// poolIndex returns the power-of-two bucket index for a given requested buffer length l.
+func poolIndex(l int) int {
+	if l <= 1 {
+		return 0
+	}
+	return bits.Len(uint(l - 1))
+}
+
+
