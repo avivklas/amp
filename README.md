@@ -1,37 +1,25 @@
-# AMP — Stream Utilities & Virtual Networking Framing for Go
+# amp
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/avivklas/amp.svg)](https://pkg.go.dev/github.com/avivklas/amp)
+[![CI](https://github.com/avivklas/amp/actions/workflows/ci.yml/badge.svg)](https://github.com/avivklas/amp/actions/workflows/ci.yml)
 [![Go Report Card](https://goreportcard.com/badge/github.com/avivklas/amp)](https://goreportcard.com/report/github.com/avivklas/amp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-**AMP** provides lightweight stream utilities for building **virtual networking solutions** and **custom application protocols** on top of existing stream connections (`io.ReadWriter`, `net.Conn`, Unix domain sockets, pipes, etc.).
+`amp` is a lightweight Go library for **length-prefixed binary stream framing** and **PROXY-protocol-style connection metadata handshakes** over any `io.ReadWriter` (`net.Conn`, Unix domain sockets, pipes, or in-memory buffers).
 
-Just like the **PROXY protocol** prepends logical connection details (e.g. client IP, virtual host, routing context) to a raw TCP connection, AMP allows you to attach structured metadata headers and frame binary payloads over any Go stream.
+Just as the PROXY protocol prepends logical connection context (client IP, virtual host, routing tags, auth metadata) to a raw TCP stream, `amp` lets you exchange structured string key-value headers and frame arbitrary binary payloads cleanly over byte streams.
 
----
+## Features
 
-## Key Features
+- **Length-Prefixed Binary Framing**: Frame structured metadata headers alongside raw binary payloads over any `io.ReadWriter` or split `io.Reader` / `io.Writer`.
+- **Fragmentation-Safe Reads**: Uses `io.ReadFull` internally to guarantee complete frame assembly across chunked or partial TCP reads.
+- **Zero-Allocation Streaming Path**: Reusing a `Frame` with `Reset()` and a pre-allocated payload slice delivers `0 B/op` (`0 allocs/op`) for raw data frames, backed by power-of-two `sync.Pool` buffer reuse and in-place map `clear`.
+- **Virtual Networking Handshakes**: Simple `WriteHandshake`, `ReadHandshake`, and bidirectional `Handshake` helpers for connection-level metadata exchange.
+- **Pluggable Header Codecs**: Ships with `MsgPackHeaderCodec` (default) and `BinaryHeaderCodec` (compact little-endian binary key-value encoding), with `HeaderEncoderTo` support to avoid intermediate byte slice allocations when writing.
 
-- 🚀 **Zero-Allocation Stream Read/Write**: Optimized buffer reuse, in-place map clearing (`clear`), reusable slice capacity, and persistent length buffers deliver 0 heap allocations per operation on frame streaming.
-- 🌐 **Virtual Networking Headers**: Attach PROXY-protocol-style connection metadata (client IP, routing tags, TLS info, auth tokens) over raw streams using simple handshake helpers.
-- 📦 **Binary Stream Framing**: Length-prefixed framing over any `io.ReadWriter` for multiplexing or custom protocol building.
-- 🛡️ **Stream Safety**: Uses `io.ReadFull` under the hood to guarantee complete frame assembly over chunked or fragmented network TCP streams.
-- 🧩 **Pluggable Header Codecs**: Default MessagePack header serialization (`MsgPackHeaderCodec`) and high-performance binary codec (`BinaryHeaderCodec`) with zero-alloc `HeaderEncoderTo` interface support.
+## Requirements
 
----
-
-## Wire Format
-
-Each AMP Frame sent over the wire is serialized into four contiguous segments:
-
-```text
-+-------------------+--------------------+-------------------+--------------------+
-| Header Len (uint32)| Header Payload     | Data Len (uint32) | Data Payload       |
-| 4 bytes (LE)      | (Header bytes)     | 4 bytes (LE)      | (Binary data)      |
-+-------------------+--------------------+-------------------+--------------------+
-```
-
----
+- Go **1.24** or later
 
 ## Installation
 
@@ -39,34 +27,32 @@ Each AMP Frame sent over the wire is serialized into four contiguous segments:
 go get github.com/avivklas/amp
 ```
 
----
+## Wire Format
 
-## Zero-Allocation Reusable Frames
+Each frame written to a stream consists of four segments in little-endian byte order:
 
-To achieve 0 heap allocations during high-frequency network loop streaming, reuse `Frame` instances across `Read` and `Write` calls:
-
-```go
-stream := amp.NewStream(conn)
-
-frame := amp.NewFrame()
-frame.SetData(make([]byte, 0, 4096)) // Pre-allocate initial slice capacity
-
-for {
-    frame.Reset() // Clears metadata map in-place & reslices payload to [:0] without allocating
-    if err := stream.Read(frame); err != nil {
-        break
-    }
-    // Process frame...
-}
+```text
++--------------------+--------------------+------------------+------------------+
+| Header Len (u32LE) | Header Payload     | Data Len (u32LE) | Data Payload     |
+| 4 bytes            | (Header Len bytes) | 4 bytes          | (Data Len bytes) |
++--------------------+--------------------+------------------+------------------+
 ```
 
----
+- When a frame has no metadata (`len == 0`), `Header Len` is `0` and the codec is bypassed entirely (no header payload bytes are written or decoded).
+- When a frame has an empty payload, `Data Len` is `0` and no data payload bytes are written.
 
-## Quickstart Examples
+### Header Codecs
 
-### 1. Connection Handshake (Virtual Networking / PROXY Style)
+| Codec | Format | Notes |
+| --- | --- | --- |
+| `MsgPackHeaderCodec` *(default)* | MessagePack map (`{"metadata": map[string]string}`) | Interoperable, compact, implements `HeaderEncoderTo` |
+| `BinaryHeaderCodec` | `count` (`u16LE`) followed by `[keyLen (u16LE), key, valLen (u16LE), val]` pairs | Minimal overhead; keys and values up to 65,535 bytes (`uint16`) |
 
-Exchange virtual connection metadata (such as client IP, virtual host, or auth tokens) immediately after establishing a stream connection.
+## Quick Start
+
+### 1. Connection Handshake (PROXY-Style Metadata)
+
+Prepend connection metadata immediately after establishing a connection, before handing the stream off to your application protocol:
 
 ```go
 package main
@@ -74,46 +60,49 @@ package main
 import (
 	"fmt"
 	"net"
+
 	"github.com/avivklas/amp"
 )
 
-// Server reads initial virtual connection metadata from client.
 func handleConnection(conn net.Conn) {
 	defer conn.Close()
 
 	meta, err := amp.ReadHandshake(conn)
 	if err != nil {
-		fmt.Printf("Handshake failed: %v\n", err)
+		fmt.Printf("handshake failed: %v\n", err)
 		return
 	}
 
-	fmt.Printf("Client IP: %s, VHost: %s\n", meta["client_ip"], meta["vhost"])
+	fmt.Printf("client_ip=%s vhost=%s\n", meta["client_ip"], meta["vhost"])
 }
 
-// Client sends connection metadata over a raw TCP connection.
-func connectServer() {
+func dialWithMetadata() error {
 	conn, err := net.Dial("tcp", "127.0.0.1:8080")
 	if err != nil {
-		panic(err)
+		return err
 	}
 	defer conn.Close()
 
-	err = amp.WriteHandshake(conn, map[string]string{
+	return amp.WriteHandshake(conn, map[string]string{
 		"client_ip": "203.0.113.195",
 		"vhost":     "api.internal.network",
-		"auth_token": "secret-token",
+		"tenant":    "acme",
 	})
-	if err != nil {
-		panic(err)
-	}
 }
 ```
 
----
+For full-duplex connections (such as `net.Conn` or `net.Pipe`), use `amp.Handshake` to perform a bidirectional exchange:
+
+```go
+peerMeta, err := amp.Handshake(conn, map[string]string{
+	"node_id": "edge-router-01",
+	"region":  "us-east-1",
+})
+```
 
 ### 2. Custom Protocol Stream Framing
 
-Send structured frames containing both metadata and raw payload data over any `io.ReadWriter`.
+Send and receive frames carrying both metadata headers and binary payloads:
 
 ```go
 package main
@@ -121,78 +110,116 @@ package main
 import (
 	"bytes"
 	"fmt"
+
 	"github.com/avivklas/amp"
 )
 
 func main() {
-	// Create an in-memory buffer simulating a stream
 	buf := &bytes.Buffer{}
 	stream := amp.NewStream(buf)
 
-	// Construct a frame
-	frameOut := amp.NewFrame()
-	frameOut.SetMetadata("action", "USER_LOGIN")
-	frameOut.SetMetadata("trace_id", "req-abcdef123456")
-	frameOut.SetData([]byte(`{"username": "alice", "status": "active"}`))
+	out := amp.NewFrame()
+	out.SetMetadata("action", "ping")
+	out.SetMetadata("trace_id", "req-abcdef123456")
+	out.SetData([]byte(`{"status":"ok"}`))
 
-	// Write frame to stream
-	if err := stream.Write(frameOut); err != nil {
+	if err := stream.Write(out); err != nil {
 		panic(err)
 	}
 
-	// Read frame from stream
-	frameIn := amp.NewFrame()
-	if err := stream.Read(frameIn); err != nil {
+	in := amp.NewFrame()
+	if err := stream.Read(in); err != nil {
 		panic(err)
 	}
 
-	action, _ := frameIn.Metadata("action")
-	traceID, _ := frameIn.Metadata("trace_id")
-	fmt.Printf("Action: %s | TraceID: %s\nPayload: %s\n", action, traceID, string(frameIn.Data()))
+	action, _ := in.Metadata("action")
+	traceID, _ := in.Metadata("trace_id")
+	fmt.Printf("action=%s trace_id=%s payload=%s\n", action, traceID, string(in.Data()))
 }
 ```
 
----
+### 3. Zero-Allocation Frame Reuse
 
-### 3. Bidirectional Metadata Exchange
-
-Perform a two-way connection handshake exchange:
+Pre-allocate the payload slice capacity and call `Reset()` between reads in hot loops:
 
 ```go
-// Client exchanges connection metadata with server
-peerMeta, err := amp.Handshake(conn, map[string]string{
-    "node_id": "edge-router-01",
-    "region":  "us-east-1",
-})
+stream := amp.NewStream(conn)
+
+frame := amp.NewFrame()
+frame.SetData(make([]byte, 0, 4096)) // Pre-allocate reusable capacity
+
+for {
+	frame.Reset() // Clears metadata map in-place and reslices data to [:0]
+	if err := stream.Read(frame); err != nil {
+		break
+	}
+	// Process frame.Data() and frame.Metadata(...)
+}
 ```
 
----
+### 4. Using `BinaryHeaderCodec`
+
+Swap the default MessagePack codec for `BinaryHeaderCodec` when both peers speak `amp`:
+
+```go
+stream := amp.NewStreamWithCodec(conn, &amp.BinaryHeaderCodec{})
+```
 
 ## API Reference
 
-### Core Types
+### Streams & Interfaces
 
-- **`amp.Stream`**: Embedded `FrameReader` and `FrameWriter` for stream operations.
-  - `NewStream(rw io.ReadWriter) *Stream`
-  - `NewStreamWithCodec(rw io.ReadWriter, codec HeaderCodec) *Stream`
-  - `NewStreamReadWriter(r io.Reader, w io.Writer) *Stream`
-- **`amp.Frame`**: Protocol frame carrying metadata and raw payload.
-  - `NewFrame() *Frame`
-  - `SetMetadata(key, value string)`
-  - `Metadata(key string) (value string, ok bool)`
-  - `SetMetadataMap(m map[string]string)`
-  - `MetadataMap() map[string]string`
-  - `SetData(b []byte)`
-  - `Data() []byte`
-  - `Reset()`
-- **Codecs**:
-  - `amp.MsgPackHeaderCodec`: Default MessagePack header serializer.
-  - `amp.BinaryHeaderCodec`: High-performance compact binary key-value codec.
-- **`amp.Handshake` / `WriteHandshake` / `ReadHandshake`**: Stream initialization utilities for virtual networking header metadata.
+- `type Stream struct { FrameReader; FrameWriter }`
+- `NewStream(rw io.ReadWriter) *Stream` — creates a stream using `MsgPackHeaderCodec`.
+- `NewStreamReadWriter(r io.Reader, w io.Writer) *Stream` — creates a stream from separate reader and writer.
+- `NewStreamWithCodec(rw io.ReadWriter, codec HeaderCodec) *Stream` — creates a stream with a custom `HeaderCodec`.
+- `NewStreamWithCodecReadWriter(r io.Reader, w io.Writer, codec HeaderCodec) *Stream` — creates a stream from separate reader/writer and custom `HeaderCodec`.
+- `StreamServer(rw io.ReadWriter) *Stream` — backward-compatibility alias for `NewStream`.
+- `FrameReader` (`Read(*Frame) error`), `FrameWriter` (`Write(*Frame) error`), `FrameReadWriter`.
 
----
+### Frames
+
+- `NewFrame() *Frame`
+- `(*Frame).Reset()`
+- `(*Frame).Data() []byte` / `(*Frame).SetData(b []byte)`
+- `(*Frame).Metadata(key string) (string, bool)` / `(*Frame).SetMetadata(key, value string)`
+- `(*Frame).MetadataMap() map[string]string` / `(*Frame).SetMetadataMap(m map[string]string)`
+
+### Handshakes
+
+- `WriteHandshake(w io.Writer, meta map[string]string) error`
+- `ReadHandshake(r io.Reader) (map[string]string, error)`
+- `Handshake(rw io.ReadWriter, localMeta map[string]string) (peerMeta map[string]string, err error)`
+
+### Codecs
+
+- `HeaderCodec` (`Encode(*header) ([]byte, error)`, `Decode(*header, []byte) error`)
+- `HeaderEncoderTo` (`EncodeTo(io.Writer, *header) error`)
+- `MsgPackHeaderCodec`
+- `BinaryHeaderCodec`
+
+## Testing & Benchmarks
+
+Run the unit tests with the race detector:
+
+```bash
+go test -v -race ./...
+```
+
+Run benchmarks:
+
+```bash
+go test -bench=. -benchmem ./...
+```
+
+Sample results on `linux/amd64` (Intel Xeon @ 2.30GHz):
+
+```text
+BenchmarkFrameReadWriter-2       787489   1461 ns/op   208 B/op   8 allocs/op
+BenchmarkNoHeaderZeroAlloc-2   12651654     93.19 ns/op  0 B/op   0 allocs/op
+BenchmarkBReuse-2              13876251     87.29 ns/op 24 B/op   1 allocs/op
+```
 
 ## License
 
-[MIT](LICENSE)
-
+This project is licensed under the [MIT License](LICENSE).
